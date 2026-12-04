@@ -63,8 +63,10 @@ EXPECTATIONS = {
         "first_intensities": [162],
         "first_precursor": {
             "mz": 500.0,
-            "rt": 0.2,
-            "im": 1.25,
+            # timsrust 0.6 reports the retention time of the parent frame
+            # and the ion mobility of the truncated average scan number.
+            "rt": 0.1,
+            "im": 1.1666666666666667,
             "charge": 2,
             "intensity": 10,
         },
@@ -72,10 +74,28 @@ EXPECTATIONS = {
 }
 
 
-@pytest.mark.parametrize("file", ["test.ms2", "test2.ms2", "dda_test.d"])
+# timsrust 0.6.8 cannot read these mini-tdf fixtures: it only detects files
+# named exactly `ms2spectrum.bin` and `ms2spectrum.parquet`, and it requires
+# the `Intensity` column to be a float.
+MINITDF_XFAIL = pytest.mark.xfail(
+    reason="timsrust 0.6.8 cannot read these mini-tdf fixtures",
+    raises=OSError,
+    strict=True,
+)
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        pytest.param("test.ms2", marks=MINITDF_XFAIL),
+        pytest.param("test2.ms2", marks=MINITDF_XFAIL),
+        "dda_test.d",
+    ],
+)
 def test_minitdf_file_reading(shared_datadir, file):
     datafile = str(shared_datadir / file)
-    specs = timsrust_pyo3.read_all_spectra(datafile)
+    # The synthetic files have no calibration tables.
+    specs = timsrust_pyo3.read_all_spectra(datafile, calibrated=False)
 
     assert len(specs) == EXPECTATIONS[file]["n_spectra"]
     assert specs[0].mz_values == EXPECTATIONS[file]["first_mzs"]
@@ -110,7 +130,7 @@ def test_frame_converters(shared_datadir):
         shared_datadir / "230711_idleflow_400-1000mz_25mz_diaPasef_10sec.d/analysis.tdf"
     )
     reader = timsrust_pyo3.FrameReader(file)
-    metadata = timsrust_pyo3.Metadata(file2)
+    metadata = timsrust_pyo3.Metadata(file2, calibrated=False)
     allframes = reader.read_all_frames()
 
     resolved_mzs = metadata.resolve_mzs(allframes[0].tof_indices)
@@ -128,8 +148,20 @@ def test_frame_converters(shared_datadir):
     # These changed in timsrust 0.4.0 ... make sure they are correct
     # assert resolved_scans[-1] >= 0.81
     # assert resolved_scans[-1] <= 0.82
-    assert resolved_scans[-1] >= 0.6389
-    assert resolved_scans[-1] <= 0.6390
+    # ... and again in timsrust 0.6.0
+    # assert resolved_scans[-1] >= 0.6389
+    # assert resolved_scans[-1] <= 0.6390
+    assert resolved_scans[-1] >= 0.6379
+    assert resolved_scans[-1] <= 0.6380
+
+    # The calibration stored in the file gives different mobilities.
+    calibrated = timsrust_pyo3.Metadata(file2)
+    calibrated_scans = calibrated.resolve_scans(
+        list(range(1, len(allframes[0].scan_offsets) + 1))
+    )
+    assert len(calibrated_scans) == 710
+    assert 1.40 <= calibrated_scans[0] <= 1.41
+    assert 0.6388 <= calibrated_scans[-1] <= 0.6389
 
 
 def test_flattening(shared_datadir):
@@ -173,9 +205,9 @@ def test_flattening(shared_datadir):
     for f in dense_frames:
         assert len(f.intensities) == len(f.mzs)
         assert len(f.intensities) == len(f.imss)
-        assert all(
-            isinstance(i, int) for i in f.intensities
-        ), f"Not all intensities are ints ({set([type(i) for i in f.intensities])})"
+        assert all(isinstance(i, int) for i in f.intensities), (
+            f"Not all intensities are ints ({set([type(i) for i in f.intensities])})"
+        )
         assert all(isinstance(m, float) for m in f.mzs), "Not all mzs are floats"
         assert all(isinstance(i, float) for i in f.imss), "Not all imss are floats"
         assert all(i >= 0 for i in f.intensities)

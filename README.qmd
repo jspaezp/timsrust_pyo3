@@ -31,6 +31,33 @@ specs[0]
 
 This shoudl work fine for a lot of cases.
 
+### Calibration
+
+For TDF data (a `.d` folder with an `analysis.tdf`), m/z and ion mobility
+values are computed with the calibration that the instrument stored in the
+file, using [timsrust-calibration](https://github.com/jspaezp/timsrust-calibration).
+This includes the temperature correction of the m/z values.
+
+To get the values that `timsrust` computes on its own, pass
+`calibrated=False`. This works for `read_all_spectra`, `SpectrumReader`,
+and `Metadata`.
+
+```{python}
+uncalibrated = timsrust_pyo3.read_all_spectra(datafile, calibrated=False)
+print(specs[0].mz_values[:3])
+print(uncalibrated[0].mz_values[:3])
+```
+
+Some things to know:
+
+- Precursor and isolation m/z values are stored by the instrument and are
+  never recalibrated.
+- If a file lacks the calibration that is needed, a warning is raised and
+  the uncalibrated values are used instead. This is decided separately for
+  m/z and ion mobility.
+- Other formats, such as mini-tdf, do not store peaks as TOF indices, so
+  `calibrated` has no effect on them.
+
 If you want a more ... raw representation of the data, we can use the `FrameReader` class.
 
 
