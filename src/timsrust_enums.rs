@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use pyo3::prelude::*;
 
-use timsrust::{AcquisitionType, MSLevel};
+use timsrust::core::{AcquisitionType, MSLevel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[pyclass(eq, eq_int, name = "AcquisitionType")]

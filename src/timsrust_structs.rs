@@ -1,17 +1,15 @@
-use std::sync::Arc;
-
 use pyo3::exceptions::PyIOError;
 use pyo3::types::PyString;
 use std::path::PathBuf;
 
-use crate::timsrust_converters::{PyFrame2RtConverter, PyScan2ImConverter, PyTof2MzConverter};
+use crate::timsrust_converters::{
+    converters_for, no_panic, MzConv, PyFrame2RtConverter, PyScan2ImConverter, PyTof2MzConverter,
+};
 use crate::timsrust_enums::{PyAcquisitionType, PyMSLevel};
 use pyo3::prelude::*;
 use std::fmt::Display;
-use timsrust::converters::ConvertableDomain;
-use timsrust::readers::MetadataReader;
-use timsrust::QuadrupoleSettings;
-use timsrust::{Frame, Metadata, Precursor, Spectrum};
+use timsrust::core::{Frame, Mz, Precursor, QuadrupoleSettings, Spectrum, TofIndex};
+use timsrust::tdf::{Metadata, TdfFrameReader};
 
 #[derive(Clone, Debug, PartialEq)]
 #[pyclass(name = "QuadrupoleSettings")]
@@ -64,26 +62,14 @@ impl PyQuadrupoleSettings {
 
 impl From<&QuadrupoleSettings> for PyQuadrupoleSettings {
     fn from(x: &QuadrupoleSettings) -> Self {
+        let windows = &x.isolation_windows;
         PyQuadrupoleSettings {
             index: x.index,
             scan_starts: x.scan_starts.to_owned(),
             scan_ends: x.scan_ends.to_owned(),
-            isolation_mz: x.isolation_mz.to_owned(),
-            isolation_width: x.isolation_width.to_owned(),
-            collision_energy: x.collision_energy.to_owned(),
-        }
-    }
-}
-
-impl From<Arc<QuadrupoleSettings>> for PyQuadrupoleSettings {
-    fn from(x: Arc<QuadrupoleSettings>) -> Self {
-        PyQuadrupoleSettings {
-            index: x.index,
-            scan_starts: x.scan_starts.to_owned(),
-            scan_ends: x.scan_ends.to_owned(),
-            isolation_mz: x.isolation_mz.to_owned(),
-            isolation_width: x.isolation_width.to_owned(),
-            collision_energy: x.collision_energy.to_owned(),
+            isolation_mz: windows.iter().map(|w| f64::from(w.center())).collect(),
+            isolation_width: windows.iter().map(|w| f64::from(w.width())).collect(),
+            collision_energy: windows.iter().map(|w| w.collision_energy()).collect(),
         }
     }
 }
@@ -110,21 +96,20 @@ pub struct PyFrame {
     pub intensity_correction_factor: f64,
 }
 
-impl From<Frame> for PyFrame {
-    fn from(frame: Frame) -> Self {
-        let acquisition_type = PyAcquisitionType::from(&frame.acquisition_type);
-        let ms_level = PyMSLevel::from(&frame.ms_level);
-        let quadrupole_settings = PyQuadrupoleSettings::from(frame.quadrupole_settings.clone());
+impl From<&Frame> for PyFrame {
+    fn from(frame: &Frame) -> Self {
+        let info = frame.info();
+        let ions = frame.ions();
         PyFrame {
-            scan_offsets: frame.scan_offsets,
-            tof_indices: frame.tof_indices,
-            intensities: frame.intensities,
-            index: frame.index,
-            rt: frame.rt,
-            acquisition_type,
-            ms_level,
-            quadrupole_settings,
-            intensity_correction_factor: frame.intensity_correction_factor,
+            scan_offsets: ions.scan_offsets().to_owned(),
+            tof_indices: ions.tof_indices().iter().map(|x| u32::from(*x)).collect(),
+            intensities: ions.intensities().iter().map(|x| u32::from(*x)).collect(),
+            index: info.index(),
+            rt: info.rt_in_seconds(),
+            acquisition_type: PyAcquisitionType::from(&info.acquisition_type()),
+            ms_level: PyMSLevel::from(&info.ms_level()),
+            quadrupole_settings: PyQuadrupoleSettings::from(info.quadrupole_settings().as_ref()),
+            intensity_correction_factor: info.intensity_correction_factor(),
         }
     }
 }
@@ -176,20 +161,28 @@ pub struct PySpectrum {
     pub isolation_width: f64,
 }
 
-impl From<Spectrum> for PySpectrum {
-    fn from(spectrum: Spectrum) -> Self {
+impl From<Spectrum<Mz>> for PySpectrum {
+    fn from(spectrum: Spectrum<Mz>) -> Self {
+        let window = spectrum.isolation_window();
         PySpectrum {
-            mz_values: spectrum.mz_values,
-            intensities: spectrum.intensities,
-            precursor: match &spectrum.precursor {
-                Some(x) => Some(PyPrecursor::new(x)),
-                None => None,
-            },
-            index: spectrum.index,
-            collision_energy: spectrum.collision_energy,
-            isolation_mz: spectrum.isolation_mz,
-            isolation_width: spectrum.isolation_width,
+            mz_values: spectrum.mz_values().iter().map(|x| f64::from(*x)).collect(),
+            intensities: spectrum.intensities().to_owned(),
+            precursor: spectrum.precursor().as_ref().map(PyPrecursor::new),
+            index: spectrum.index(),
+            collision_energy: window.collision_energy(),
+            isolation_mz: f64::from(window.center()),
+            isolation_width: f64::from(window.width()),
         }
+    }
+}
+
+impl PySpectrum {
+    /// Convert a raw TDF spectrum, which is numbered by its position in
+    /// the reader.
+    pub fn from_tof(spectrum: Spectrum<TofIndex>, converter: &MzConv, index: usize) -> Self {
+        let mut spectrum = PySpectrum::from(spectrum.convert_to(converter));
+        spectrum.index = index;
+        spectrum
     }
 }
 
@@ -240,64 +233,74 @@ pub struct PyMetadata {
     pub upper_mz: f64,
 }
 
-impl From<&Metadata> for PyMetadata {
-    fn from(x: &Metadata) -> Self {
-        PyMetadata {
-            path: x.path.to_owned(),
-            rt_converter: PyFrame2RtConverter::from(&x.rt_converter),
-            im_converter: PyScan2ImConverter::from(&x.im_converter),
-            mz_converter: PyTof2MzConverter::from(&x.mz_converter),
-            compression_type: x.compression_type,
-            lower_rt: x.lower_rt,
-            upper_rt: x.upper_rt,
-            lower_im: x.lower_im,
-            upper_im: x.upper_im,
-            lower_mz: x.lower_mz,
-            upper_mz: x.upper_mz,
-        }
-    }
-}
-
 #[pymethods]
 impl PyMetadata {
     #[new]
-    pub fn new(path: PathBuf) -> PyResult<Self> {
-        let reader = MetadataReader::new(&path).map_err(|e| PyIOError::new_err(e.to_string()))?;
-        Ok(PyMetadata::from(&reader))
+    #[pyo3(signature = (path, calibrated=true))]
+    pub fn new(py: Python<'_>, path: PathBuf, calibrated: bool) -> PyResult<Self> {
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| PyIOError::new_err("The path is not valid UTF-8"))?;
+        let open_error =
+            |e: String| PyIOError::new_err(format!("Could not open '{path_str}': {e}"));
+        let (metadata, rt_values) = no_panic(path_str, || {
+            let metadata = Metadata::new(path_str).map_err(|e| open_error(e.to_string()))?;
+            let reader = TdfFrameReader::new(path_str).map_err(|e| open_error(e.to_string()))?;
+            let mut ids: Vec<usize> = reader.iter_indices().collect();
+            ids.sort_unstable();
+            let rt_values = ids
+                .iter()
+                .map(|id| reader.get_info(*id).map(|info| info.rt_in_seconds()))
+                .collect::<Result<Vec<f64>, _>>()
+                .map_err(|e| open_error(e.to_string()))?;
+            Ok((metadata, rt_values))
+        })?;
+        let converters = converters_for(py, path_str, calibrated)?;
+        Ok(PyMetadata {
+            path: path.clone(),
+            rt_converter: PyFrame2RtConverter { rt_values },
+            im_converter: PyScan2ImConverter {
+                converter: converters.im,
+            },
+            mz_converter: PyTof2MzConverter {
+                converter: converters.mz,
+            },
+            compression_type: metadata.compression_type(),
+            lower_rt: f64::from(metadata.lower_rt()),
+            upper_rt: f64::from(metadata.upper_rt()),
+            lower_im: f64::from(metadata.lower_im()),
+            upper_im: f64::from(metadata.upper_im()),
+            lower_mz: f64::from(metadata.lower_mz()),
+            upper_mz: f64::from(metadata.upper_mz()),
+        })
     }
 
     pub fn __repr__(&self) -> String {
         format!("Metadata(path='{}')", self.path.to_str().unwrap_or("None"))
     }
 
-    fn resolve_mzs(&self, tofs: Vec<u32>) -> Vec<f64> {
+    fn resolve_mzs(&self, tofs: Vec<u32>) -> PyResult<Vec<f64>> {
         tofs.iter().map(|x| self.mz_converter.convert(*x)).collect()
     }
 
-    fn invert_mzs(&self, mzs: Vec<f64>) -> Vec<u32> {
-        mzs.iter()
-            .map(|x| self.mz_converter.invert(*x) as u32)
-            .collect()
+    fn invert_mzs(&self, mzs: Vec<f64>) -> PyResult<Vec<u32>> {
+        mzs.iter().map(|x| self.mz_converter.invert(*x)).collect()
     }
 
-    fn resolve_scans(&self, ims: Vec<u32>) -> Vec<f64> {
+    fn resolve_scans(&self, ims: Vec<u32>) -> PyResult<Vec<f64>> {
         ims.iter().map(|x| self.im_converter.convert(*x)).collect()
     }
 
-    fn invert_scans(&self, ims: Vec<f64>) -> Vec<u32> {
-        ims.iter()
-            .map(|x| self.im_converter.invert(*x) as u32)
-            .collect()
+    fn invert_scans(&self, ims: Vec<f64>) -> PyResult<Vec<u32>> {
+        ims.iter().map(|x| self.im_converter.invert(*x)).collect()
     }
 
-    fn resolve_frames(&self, rts: Vec<u32>) -> Vec<f64> {
+    fn resolve_frames(&self, rts: Vec<u32>) -> PyResult<Vec<f64>> {
         rts.iter().map(|x| self.rt_converter.convert(*x)).collect()
     }
 
-    fn invert_frames(&self, rts: Vec<f64>) -> Vec<u32> {
-        rts.iter()
-            .map(|x| self.rt_converter.invert(*x) as u32)
-            .collect()
+    fn invert_frames(&self, rts: Vec<f64>) -> PyResult<Vec<u32>> {
+        rts.iter().map(|x| self.rt_converter.invert(*x)).collect()
     }
 }
 
@@ -323,13 +326,13 @@ pub struct PyPrecursor {
 impl PyPrecursor {
     fn new(precursor: &Precursor) -> Self {
         PyPrecursor {
-            mz: precursor.mz.to_owned(),
-            rt: precursor.rt.to_owned(),
-            im: precursor.im.to_owned(),
-            charge: precursor.charge.to_owned(),
-            intensity: precursor.intensity.to_owned(),
-            index: precursor.index.to_owned(),
-            frame_index: precursor.frame_index.to_owned(),
+            mz: f64::from(precursor.mz()),
+            rt: f64::from(precursor.rt()),
+            im: f64::from(precursor.im()),
+            charge: precursor.charge().as_ref().map(|x| i8::from(*x) as usize),
+            intensity: *precursor.intensity(),
+            index: precursor.index(),
+            frame_index: usize::from(precursor.frame_index()),
         }
     }
 }

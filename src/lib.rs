@@ -3,7 +3,6 @@ pub mod timsrust_enums;
 pub mod timsrust_readers;
 pub mod timsrust_structs;
 
-use pyo3::exceptions::PyIOError;
 use pyo3::prelude::*;
 
 use crate::timsrust_enums::{PyAcquisitionType, PyMSLevel};
@@ -12,29 +11,13 @@ use crate::timsrust_structs::{PyFrame, PyMetadata, PyPrecursor, PyQuadrupoleSett
 
 #[pyfunction]
 fn read_all_frames(path: String) -> PyResult<Vec<PyFrame>> {
-    let reader = timsrust::readers::FrameReader::new(&path).unwrap();
-    let tims_reader = PyFrameReader { reader, i: 0 };
-    tims_reader.read_all_frames()
+    PyFrameReader::new(&path)?.read_all_frames()
 }
 
 #[pyfunction]
-fn read_all_spectra(path: String) -> PyResult<Vec<PySpectrum>> {
-    let reader = timsrust::readers::SpectrumReader::build()
-        .with_path(&path)
-        .finalize();
-
-    if reader.is_err() {
-        return Err(PyIOError::new_err(reader.err().unwrap().to_string()));
-    }
-    let reader = reader.unwrap();
-    reader
-        .get_all()
-        .into_iter()
-        .map(|x| match x {
-            Ok(x) => Ok(PySpectrum::from(x)),
-            Err(e) => Err(PyIOError::new_err(e.to_string())),
-        })
-        .collect()
+#[pyo3(signature = (path, calibrated=true))]
+fn read_all_spectra(py: Python<'_>, path: String, calibrated: bool) -> PyResult<Vec<PySpectrum>> {
+    PySpectrumReader::new(py, &path, calibrated)?.read_all_spectra()
 }
 
 #[pymodule]
